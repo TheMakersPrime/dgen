@@ -1,2 +1,2 @@
 # dgen
-A Rust based lightweight code generator for dart/flutter 
+dgen is a lightweight Dart code generation engine
