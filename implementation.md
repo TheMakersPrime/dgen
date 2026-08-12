@@ -1,8 +1,8 @@
 # dgen Implementation Document
 
-Status: Draft (v0.1)
+#### Status: Draft (v0.2)
 
-This document describes how dgen is implemented. Unlike the protocol document, which defines what dgen is capable of, this document focuses on the architecture, implementation decisions, and the rationale behind those decisions.
+This document describes how dgen is implemented. Unlike the protocol document, which defines what dgen is capable of, this document focuses on the architecture, implementation decisions, execution flow, and the rationale behind those decisions.
 
 This is a living document and will evolve alongside the project.
 
@@ -10,7 +10,7 @@ This is a living document and will evolve alongside the project.
 
 The goal of dgen is to provide a lightweight, extensible, and fast code generation framework for Dart.
 
-Unlike build_runner, dgen intentionally limits its scope. It does not attempt to become a general-purpose build system. Instead, it focuses solely on parsing Dart source code, exposing rich metadata to user-defined generators, and writing generated output to disk.
+Unlike build_runner, dgen intentionally limits its scope. It does not attempt to become a general-purpose build system. Instead, it focuses primarily on parsing Dart source code, exposing rich metadata to user-defined generators, and writing generated output to disk.
 
 The philosophy of dgen is to provide powerful primitives while avoiding unnecessary opinions. Wherever possible, dgen should provide building blocks instead of enforcing architectures.
 
@@ -20,10 +20,12 @@ The philosophy of dgen is to provide powerful primitives while avoiding unnecess
 * Minimal configuration.
 * Simple mental model.
 * Easy to extend.
+* Easy generator authoring.
 * Deterministic output.
 * Rich metadata.
 * Small public API.
 * Maximum flexibility for generator authors.
+* Clear separation between the engine and user-defined generation logic.
 
 ### Non Goals
 
@@ -38,7 +40,7 @@ The following are explicitly outside the scope of the MVP.
 
 ## 2. High-Level Architecture
 
-The project is divided into two independent components.
+The dgen implementation consists of two primary components.
 
 ```
 dgen/
@@ -46,119 +48,393 @@ dgen/
 └── toolkit/
 ```
 
-Although both belong to the same project, they serve entirely different purposes.
+The two components have fundamentally different responsibilities.
+
+```
+┌─────────────────────────────────────────────┐
+│                 User Project                │
+│                                             │
+│  Generators + DgenRegistry + configuration  │
+└──────────────────────┬──────────────────────┘
+                       │
+                       │ Dart worker
+                       ▼
+┌─────────────────────────────────────────────┐
+│                   Toolkit                   │
+│                                             │
+│  Worker runtime                             │
+│  Generator interfaces                       │
+│  Metadata types                             │
+│  Registry                                   │
+│  Builder interfaces                         │
+└──────────────────────┬──────────────────────┘
+                       │
+                 stdin/stdout
+                       │
+                       ▼
+┌─────────────────────────────────────────────┐
+│                   Engine                    │
+│                                             │
+│  Project discovery                          │
+│  Configuration                              │
+│  Parsing                                    │
+│  Metadata extraction                        │
+│  Generator orchestration                    │
+│  Output planning                            │
+│  File writing                               │
+│  Cleanup                                    │
+└─────────────────────────────────────────────┘
+```
 
 ### Engine
 
 The Engine is implemented in Rust.
 
-It is responsible for executing the entire generation pipeline.
+It is responsible for executing the generation pipeline and owns the project-level execution lifecycle.
 
-The engine parses Dart source code, extracts metadata, invokes generators, plans outputs, and writes generated files.
+The engine does not directly execute user generators.
 
-The engine owns execution.
+Instead, it starts a Dart worker belonging to the user’s project and communicates with that worker.
 
 ### Toolkit
 
 The Toolkit is implemented in Dart.
 
-It provides the APIs used by developers when writing generators.
+It provides the APIs and runtime required by developers when writing generators.
 
 The toolkit contains:
 
 * Metadata classes
 * Generator interfaces
+* Builder interfaces
 * Annotation definitions
+* DgenRegistry
+* Worker runtime
 * Helper utilities
 * Opinionated generation helpers
 
-The toolkit does not execute generators.
+The toolkit does not contain user generators.
 
-Instead, it provides the building blocks required to implement them.
+User generators live inside the user’s own project and depend on the toolkit package.
 
-User generators are not part of the toolkit.
+## 3. Engine and Worker Boundary
 
-They live inside the user’s own project and simply depend on the toolkit package.
+The most important architectural boundary in dgen is the separation between the Rust engine and the Dart worker.
 
-## 3. Repository Structure
+The engine owns orchestration.
 
-Current repository layout.
+The worker owns Dart execution.
+
+This allows the engine to remain independent of the user’s Dart generator implementation.
 
 ```
-dgen/
-├── engine/
-├── toolkit/
-└── docs/
+Engine
+  │
+  │ starts worker
+  ▼
+Dart Worker
+  │
+  │ invokes user generators
+  ▼
+User Generators
 ```
 
-Additional directories may be introduced as the project grows, but the separation between the engine and toolkit should remain.
+The worker is a long-running process.
 
-## 4. Engine
+The engine communicates with it through the worker’s standard input and standard output.
 
-The engine is the heart of dgen.
+Standard error is reserved for diagnostics and human-readable logging.
 
-Its responsibility is orchestration.
+```
+Engine ───── stdin ─────► Worker
+Engine ◄──── stdout ───── Worker
+Engine ◄──── stderr ───── Worker
+             diagnostics
+```
 
-It owns every stage of the build pipeline.
+The worker remains alive while the engine performs a generation run.
 
-Current responsibilities include:
+## 4. Worker
 
-* CLI
-* Project discovery
-* Configuration loading
-* Source discovery
-* Parsing
-* Metadata extraction
-* Generator orchestration
-* Output planning
-* File writing
-* Formatting
-* Diagnostics
+The worker is the runtime bridge between the Rust engine and user-defined Dart generators.
 
-Future responsibilities include:
+The worker is implemented using the dgen toolkit.
 
-* Incremental builds
-* Build graph
-* File watching
-* Parallel execution
-* Persistent caching
+A user’s project provides a worker entry point that initializes its DgenRegistry.
 
-The engine intentionally knows nothing about user-defined generation logic beyond invoking it and receiving generated output.
+For example:
 
-## 5. Toolkit
+```dart
+void main(List<String> arguments) {
+  DgenRegistry(
+    entries: [
+      DgenEntry(
+        generator: StateGenerator(),
+      ),
+      DgenEntry(
+        generator: ModelGenerator(),
+        supportingBuilder: Merger(),
+      ),
+    ],
+  ).run();
+}
+```
 
-The toolkit defines the public programming model of dgen.
+The registration code is executed once when the worker starts.
 
-Everything a generator author interacts with should come from this package.
+The worker then remains alive and waits for requests from the engine.
+
+The engine does not repeatedly start the user’s Dart process for each piece of metadata.
+
+Instead:
+
+```
+Start worker
+    ↓
+Worker initializes registry
+    ↓
+Worker reports configuration
+    ↓
+Worker waits for metadata
+    ↓
+Engine sends metadata
+    ↓
+Worker invokes generators
+    ↓
+Worker returns generated output
+    ↓
+Engine sends more metadata
+    ↓
+...
+    ↓
+Engine signals completion
+    ↓
+Worker flushes supporting builders
+    ↓
+Worker returns final output
+    ↓
+Worker exits
+```
+
+This allows generator instances and supporting builders to maintain state for the duration of a generation run.
+
+## 5. Registration
+
+User-defined generators are registered through DgenRegistry.
+
+A registry contains one or more DgenEntry objects.
+
+Each entry associates a generator with optional configuration and an optional supporting builder.
+
+Conceptually:
+
+```
+DgenRegistry
+    │
+    ├── DgenEntry
+    │      ├── Generator
+    │      └── configuration
+    │
+    └── DgenEntry
+           ├── Generator
+           ├── SupportingBuilder
+           └── configuration
+```
+
+A generator may be registered independently:
+
+```
+DgenEntry(
+  generator: StateGenerator(),
+)
+```
+or together with a supporting builder:
+
+```
+DgenEntry(
+  generator: ModelGenerator(),
+  supportingBuilder: Merger(),
+)
+```
+
+The registry is therefore the user’s declaration of:
+
+* Which generators are available.
+* Which supporting builder belongs to a generator.
+* How generated output should be configured.
+* Which source locations should be scanned.
+* Which output type should be produced.
+
+The engine does not parse the user’s Dart registration source code to discover this information.
+
+Instead, the worker executes the registration code and reports the resulting configuration to the engine.
+
+This avoids requiring the engine to understand arbitrary Dart code or impose a rigid registration-file structure.
+
+## 6. Configuration Discovery
+
+The engine must first discover how the user’s project exposes its worker.
+
+The project’s package configuration is used to locate the worker entry point.
+
+Once the worker has been started, the Dart runtime executes the user’s registration code.
+
+The resulting configuration is serialized into the dgen communication protocol and sent to the engine.
+
+Conceptually:
+
+```
+pubspec / project discovery
+          ↓
+find worker entry point
+          ↓
+start Dart worker
+          ↓
+DgenRegistry executes
+          ↓
+registry configuration
+          ↓
+JSON message
+          ↓
+Rust engine
+```
+
+This means the engine does not need to understand every possible way a user could construct their registry in Dart.
+
+Dart executes Dart.
+
+The worker resolves the actual configuration.
+
+The engine consumes the resulting configuration.
+
+## 7. Engine ↔ Worker Communication
+
+The engine and worker communicate using standard input and standard output.
+
+The communication is stream-based.
+
+The transport itself does not guarantee that a complete message will arrive in one read operation. Therefore, dgen defines message framing.
+
+### Message Framing
+
+dgen uses newline-delimited JSON.
+
+Each protocol message is serialized as a single-line JSON value followed by an LF (\n) delimiter.
+
+Conceptually:
+
+```
+JSON message 1\n
+JSON message 2\n
+JSON message 3\n
+```
+
+For example:
+
+```
+{"type":"metadata","data":{...}}\n
+{"type":"metadata","data":{...}}\n
+{"type":"finish"}\n
+```
+
+The newline is the protocol delimiter.
+
+Newlines that are part of message data are escaped during JSON serialization and therefore do not become message delimiters.
+
+Why newline-delimited JSON
+
+Newline-delimited JSON was chosen because:
+
+* The protocol payload is JSON.
+* No general-purpose binary transport is required.
+* No custom length-based framing parser is required.
+* The framing implementation is simple.
+* Messages are easy to inspect during development.
+* Rust and Dart both have straightforward stream APIs.
+* The transport remains sufficient for the requirements of the MVP.
+
+The protocol payload schema itself is defined separately from the transport/framing mechanism.
+
+### Standard Error
+
+stderr is not part of the dgen protocol.
+
+The worker may write human-readable logs and diagnostics to stderr.
+
+Protocol messages must be written exclusively to stdout.
+
+This prevents debugging output from corrupting protocol communication.
+
+## 8. Generation Pipeline
+
+The generation pipeline is now split between the engine and worker.
+
+```
+Project Discovery
+        ↓
+Worker Startup
+        ↓
+Registry Configuration
+        ↓
+Configuration Exchange
+        ↓
+Source Discovery
+        ↓
+Parsing
+        ↓
+Metadata Extraction
+        ↓
+Metadata → Worker
+        ↓
+Generator Execution
+        ↓
+Generated Output → Engine
+        ↓
+Output Planning
+        ↓
+File Writing
+        ↓
+Cleanup / Diagnostics
+```
+
+The engine remains responsible for project-level orchestration.
+
+The worker remains responsible for invoking Dart generation logic.
+
+## 9. Project Discovery
+
+The engine is responsible for discovering the user’s project.
 
 Responsibilities include:
 
-* Public metadata API
-* Generator interfaces
-* Annotation definitions
-* Helper APIs
-* Opinionated generation helpers
-* Utility functions
+* Locate project root.
+* Read project/package configuration.
+* Locate the worker entry point.
+* Start the worker.
+* Receive generator configuration.
+* Discover source files.
+* Apply scan/include/exclude configuration.
+* Ignore generated files where appropriate.
 
-The toolkit should remain lightweight.
+The engine does not need to parse the Dart source containing the registry.
 
-Its purpose is to make writing generators easier, not to perform generation itself.
+The registry is executed by Dart and its resulting configuration is communicated to the engine.
 
-## 6. Parsing
+## 10. Parsing
 
 ### Parser
 
-dgen uses `tree-sitter` as its parsing engine.
+dgen uses tree-sitter as its parsing engine.
 
 Reasons for choosing tree-sitter:
 
-* Mature ecosystem
-* Excellent Rust support
-* Incremental parsing
-* High performance
-* Replaceable implementation
+* Mature ecosystem.
+* Excellent Rust support.
+* Incremental parsing.
+* High performance.
+* Replaceable implementation.
 
-Tree-sitter itself does not understand Dart.
+`Tree-sitter` itself does not understand Dart.
 
 Instead, it consumes a Dart grammar.
 
@@ -168,11 +444,11 @@ The MVP uses `tree-sitter-dart-orchard`.
 
 Reasons:
 
-* Active maintenance
-* Modern Dart syntax support
-* Proper Cargo crate
-* Community maintained
-* Fork of the original tree-sitter-dart grammar
+* Active maintenance.
+* Modern Dart syntax support.
+* Proper Cargo crate.
+* Community maintained.
+* Fork of the original tree-sitter-dart grammar.
 
 Although Orchard originated as a fork, dgen does not rely on any specific implementation details of the grammar.
 
@@ -186,15 +462,15 @@ Semantic parsing is deferred until after v1.
 
 The metadata model has been designed so that semantic information can be added later without breaking generator APIs.
 
-## 7. Metadata Model
+## 11. Metadata Model
 
 The metadata model is the most important abstraction in dgen.
 
 Generators never interact directly with:
 
-* tree-sitter nodes
-* AST objects
-* parser internals
+* tree-sitter nodes.
+* AST objects.
+* parser internals.
 
 Instead, they receive dgen metadata objects.
 
@@ -208,9 +484,32 @@ The metadata model forms the stable public API of dgen.
 
 The parser does not.
 
-## 8. Generator Contract
+### Metadata Flow
 
-The generator contract is intentionally minimal.
+Metadata is produced by the engine.
+
+Metadata is sent to the worker incrementally rather than requiring the entire project’s metadata set to be sent in one message.
+
+Conceptually:
+
+```
+Source files
+    ↓
+Parser
+    ↓
+Metadata #1 ──────► Worker
+Metadata #2 ──────► Worker
+Metadata #3 ──────► Worker
+...
+```
+
+This allows the worker to process metadata incrementally and allows supporting builders to accumulate state.
+
+## 12. Generator Contract
+
+The generator contract remains intentionally minimal.
+
+Conceptually:
 
 ```
 Metadata
@@ -220,142 +519,211 @@ Generator
 String
 ```
 
-A generator receives metadata and returns a single string.
+A generator receives metadata and produces generated textual output.
 
 The returned string is considered opaque by the engine.
 
-The engine does not parse, validate, or interpret its contents.
-
-This design was chosen after considering richer return types containing metadata, imports, merge hints, and other structured information.
-
-Those approaches were rejected because they require dgen to understand the semantics of generated output.
-
-Instead, dgen only transports strings.
+The engine does not parse or interpret generated output.
 
 This allows generators to produce:
 
-* Dart code
-* JSON
-* Markdown
-* SQL
-* GraphQL
-* Documentation
-* Intermediate representations
-* Any arbitrary textual format
+* Dart code.
+* JSON.
+* Markdown.
+* SQL.
+* GraphQL.
+* Documentation.
+* Intermediate representations.
+* Any other textual format.
 
-The meaning of the generated string belongs entirely to user-defined generation logic.
+The meaning of generated output belongs entirely to user-defined generation logic.
 
-## 9. Build Pipeline
+## 13. Generator Execution
 
-The engine executes generation using the following pipeline.
+Generators are executed by the Dart worker, not by the Rust engine.
+
+The engine determines which metadata needs to be processed and sends it to the worker.
+
+The worker determines which registered generators are applicable to that metadata.
+
+Conceptually:
 
 ```
-Project Discovery
-        ↓
-Parsing
-        ↓
-Metadata Extraction
-        ↓
-Generator Execution
-        ↓
-Output Planning
-        ↓
-File Writing
-        ↓
-Formatting
-        ↓
-Diagnostics
+Engine
+  │
+  │ Metadata
+  ▼
+Worker
+  │
+  ├── StateGenerator
+  │
+  ├── ModelGenerator
+  │
+  └── ...
 ```
 
-Each stage owns exactly one responsibility.
+The worker returns generated output to the engine.
 
-Maintaining this separation is a core architectural principle.
+The engine does not need to understand how the generator produced that output.
 
-### Project Discovery
+## 14. Supporting Builders
 
-Responsibilities:
+A generator may optionally be paired with a supporting builder.
 
-* Locate project root.
-* Read configuration.
-* Discover source files.
-* Ignore generated files.
+Example:
 
-Output:
+```dart
+DgenEntry(
+  generator: ModelGenerator(),
+  supportingBuilder: Merger(),
+)
+```
 
-A complete description of the project.
+A supporting builder exists when generated output must be accumulated or transformed before becoming a final output.
 
-### Parsing
+This allows the generator to operate on individual metadata objects while the builder handles aggregation.
 
-Responsibilities:
+For example:
 
-* Parse Dart source.
-* Produce syntax trees.
-* Report syntax errors.
+```
+Metadata #1
+    ↓
+ModelGenerator
+    ↓
+output #1
+    │
+    ├─────────────┐
+                  │
+Metadata #2       │
+    ↓             │
+ModelGenerator    │
+    ↓             │
+output #2         │
+    │             │
+    └───────┬─────┘
+            ↓
+         Merger
+            ↓
+       final output
+```
 
-Output:
+A supporting builder may therefore produce a single output from multiple generator results.
 
-Abstract syntax trees.
+This preserves the separation between:
 
-Metadata Extraction
+* Per-metadata generation.
+* Output aggregation.
 
-Responsibilities:
+The engine does not need to understand the internal merging logic.
 
-* Walk syntax trees.
-* Build metadata.
-* Resolve annotations.
-* Extract documentation.
-* Record source locations.
+The worker invokes the supporting builder because the builder belongs to the Dart generation runtime.
 
-Output:
+## 15. Output Configuration
 
-dgen metadata.
+Output configuration belongs to the generator registration.
 
-### Generator Execution
+Each generator may define:
 
-Responsibilities:
+outputDestination
 
-* Invoke user generators.
-* Pass metadata.
-* Collect returned strings.
+Defines where generated output should be written.
 
-The engine never interprets generated output.
+Example:
 
-### Output Planning
+```
+lib/generated/
+```
 
-The output planner decides how generated strings become output files.
+A destination may also describe an output pattern such as:
 
-The planner is responsible for implementing generation strategies.
+```
+lib/generated/*.g.dart
+```
 
-Generators are unaware of which strategy is used.
+If no destination is supplied, the default destination is the directory containing the source file that caused the generation.
 
-### File Writing
+### outputFileType
 
-Responsibilities:
+Defines the generated file extension/type.
 
-* Create directories.
-* Write files.
-* Invoke formatter.
-* Produce diagnostics.
+The default is:
 
-## 10. Output Strategies
+```
+.g.dart
+```
 
-dgen currently defines two output strategies.
+The design intentionally allows other textual output types.
+
+For example:
+
+```
+.txt
+.json
+.md
+.sql
+```
+
+The engine uses this configuration when planning output files.
+
+The worker does not need to send this configuration back with every generated output because the engine already received the generator configuration during worker initialization.
+
+## 16. Output Flow
+
+The worker returns generated output together with the identity of the generator that produced it.
+
+Conceptually:
+
+```
+Worker → Engine
+generator: ModelGenerator
+output: "class UserModel {...}"
+```
+
+The engine already knows the configuration associated with ModelGenerator.
+
+Therefore the worker does not need to repeatedly return:
+
+* Output destination.
+* File type.
+* Scan paths.
+* Other static generator configuration.
+
+The engine combines:
+
+```
+Generator identity
+        +
+Registered configuration
+        +
+Source metadata
+        +
+Generated output
+```
+
+to determine the final output path and file.
+
+## 17. Output Strategies
+
+dgen supports two conceptual output strategies.
 
 ### 1:1
 
-Each generated string becomes exactly one output file.
+Each generated result becomes an individual output file.
 
 Example:
 
 ```
 User.dart
-↓
+    ↓
 User.g.dart
+Order.dart
+    ↓
+Order.g.dart
 ```
 
 ### n:1
 
-Multiple generated strings are consolidated into one output.
+Multiple generated results are consolidated into a single output.
 
 Example:
 
@@ -363,19 +731,79 @@ Example:
 User.dart
 Order.dart
 Product.dart
-↓
-models.dart
+       ↓
+   ModelGenerator
+       ↓
+     Merger
+       ↓
+models.g.dart
 ```
 
-The strategy is configured by the user.
+The generator does not need to know whether its output will ultimately be written using a 1:1 or n:1 strategy.
 
-It is never determined by the generator.
+The supporting builder is responsible for aggregation when required.
 
-This separation allows the same generator to participate in either strategy without modification.
+## 18. Output Planning
 
-The engine remains completely agnostic to the meaning of generated output.
+The output planner runs inside the engine.
 
-## 11. Formatting
+It determines:
+
+* Output destination.
+* Output filename.
+* Output extension.
+* Whether multiple outputs belong to the same final file.
+* Whether an output is new or replaces an existing generated file.
+
+The planner uses the configuration obtained from the worker during initialization.
+
+Generated output itself remains opaque.
+
+The engine does not need to understand the semantics of the generated text.
+
+## 19. File Writing
+
+The engine owns file creation and modification.
+
+Responsibilities include:
+
+* Create directories.
+* Determine final paths.
+* Write generated files.
+* Format supported output types.
+* Track generated files.
+* Track generated directories.
+* Produce diagnostics.
+
+The worker does not directly write generated files.
+
+This keeps filesystem ownership inside the engine and prevents generators from bypassing the generation lifecycle.
+
+## 20. Generated File Tracking
+
+The engine maintains a record of files and directories created during generation.
+
+This is required for cleanup.
+
+For example:
+
+```
+Generation
+    ↓
+lib/generated/user.g.dart
+lib/generated/order.g.dart
+lib/generated/models.g.dart
+    ↓
+Engine records generated paths
+```
+
+When the user invokes cleanup, the engine can remove files and directories that it previously generated.
+
+Generated-file tracking is therefore an engine responsibility rather than a generator responsibility.
+
+The exact persistence mechanism for this tracking is implementation-defined.
+
+## 21. Formatting
 
 The engine formats generated Dart files before writing them.
 
@@ -383,11 +811,19 @@ Formatting is considered an implementation detail of the output stage.
 
 Support for additional output formats may be added in the future.
 
-## 12. Error Handling
+Formatting must not alter the generator contract.
+
+Generators continue to produce strings.
+
+## 22. Error Handling
 
 The default behaviour is fail-fast.
 
 If a generator fails, generation stops immediately.
+
+The worker reports the failure to the engine through the protocol.
+
+The engine is responsible for presenting the failure to the user and determining whether the worker should terminate.
 
 Future versions may allow configurable failure strategies, including:
 
@@ -397,19 +833,96 @@ Future versions may allow configurable failure strategies, including:
 
 This behaviour will be configurable.
 
-## 13. Design Principles
+## 23. Worker Lifecycle
+
+A worker has a clearly defined lifecycle.
+
+```
+START
+  ↓
+Initialize Dart runtime
+  ↓
+Execute DgenRegistry
+  ↓
+Send configuration
+  ↓
+WAIT
+  ↓
+Receive metadata
+  ↓
+Execute generators
+  ↓
+Return generated output
+  ↓
+WAIT
+  ↓
+Receive more metadata
+  ↓
+...
+  ↓
+Receive completion signal
+  ↓
+Flush supporting builders
+  ↓
+Return final generated output
+  ↓
+SHUTDOWN
+```
+
+The registry is initialized once per generation run.
+
+Generators and supporting builders may therefore retain state for the duration of the run.
+
+The engine does not create multiple registry instances for individual metadata objects.
+
+## 24. Communication Responsibilities
+
+The communication boundary should remain intentionally narrow.
+
+```
+Engine → Worker
+```
+
+The engine may send:
+
+* Generation initialization/control messages.
+* Metadata.
+* Completion signals.
+* Future control messages.
+
+```
+Worker → Engine
+```
+
+The worker may send:
+
+* Registry configuration.
+* Generated output.
+* Supporting-builder output.
+* Errors.
+* Completion status.
+
+The exact JSON payload structures are defined by the dgen protocol and may evolve independently from the implementation architecture.
+
+## 25. Design Principles
 
 ### Engine Owns Execution
 
-The engine executes builds.
+The engine owns the project-level generation lifecycle.
 
-It owns the entire generation lifecycle.
+It discovers the project, starts the worker, parses source code, produces metadata, plans output, writes files, and performs cleanup.
+
+### Worker Owns Dart Execution
+
+The worker owns execution of user-defined Dart generators and supporting builders.
+
+The engine does not execute arbitrary Dart code itself.
 
 ### Toolkit Owns Authoring APIs
 
-The toolkit exists solely to help developers write generators.
+The toolkit exists to help developers write generators.
 
-It never performs generation itself.
+It provides the generator runtime required by the worker.
 
 ### Parser Independence
 
@@ -421,7 +934,7 @@ The metadata model is not.
 
 Generated output belongs entirely to generators.
 
-The engine only transports strings.
+The engine transports and writes generated strings without interpreting their contents.
 
 ### Strategy Independence
 
@@ -429,44 +942,78 @@ Output strategy is independent from generator implementation.
 
 Generators should never need to know how their output will eventually be written.
 
+### Configuration Is Runtime-Discovered
+
+The engine does not attempt to understand arbitrary Dart registration code.
+
+The Dart worker executes the registration and reports the resulting configuration.
+
 ### Minimal Contracts
 
 Every interface inside dgen should expose the smallest contract capable of solving the problem.
 
 Smaller contracts produce simpler implementations and fewer long-term compatibility issues.
 
-## 14. Deferred Features
+### Avoid Unnecessary Generality
+
+dgen should not introduce general-purpose infrastructure unless there is a concrete requirement for it.
+
+For example, the engine/worker protocol uses newline-delimited JSON rather than a general-purpose binary framing system because dgen’s protocol payloads are JSON.
+
+## 26. Deferred Features
 
 The following items are intentionally postponed beyond the MVP.
 
-* Semantic parsing
-* Incremental builds
-* Build graph
-* Persistent cache
-* File watching
-* Parallel generation
-* Advanced diagnostics
-* Cross-generator communication
-* Plugin ecosystem
-* Performance optimizations
+* Semantic parsing.
+* Incremental builds.
+* Build graph.
+* Persistent cache.
+* File watching.
+* Parallel generation.
+* Advanced diagnostics.
+* Cross-generator communication.
+* Plugin ecosystem.
+* Performance optimizations.
+* Protocol payload optimizations.
+* Alternative transport/framing mechanisms.
 
 The architecture should remain flexible enough to accommodate these features without requiring breaking API changes.
 
-## 15. Terminology
+## 27. Terminology
 
-| Term      | Meaning                                                        |
-|-----------|----------------------------------------------------------------|
-| Engine    | Rust implementation responsible for executing generation       |
-| Toolkit   | Dart package providing APIs and helpers for writing generators |
-| Generator | User-defined logic that transforms metadata into a string      |
-| Metadata  | Stable data model exposed by the engine                        |
-| Strategy  | Defines how generated strings become output files (1:1 or n:1) |
-| Parser    | Internal implementation responsible for parsing Dart source    |
+| Term               | Meaning                                                                                  |
+|--------------------|------------------------------------------------------------------------------------------|
+| Engine             | Rust implementation responsible for project-level generation orchestration               |
+| Toolkit            | Dart package providing APIs and runtime for writing and executing generators             |
+| Worker             | Long-running Dart process started by the engine to execute user-defined generation logic |
+| Generator          | User-defined logic that transforms metadata into generated textual output                |
+| Supporting Builder | Optional user-defined logic that aggregates or transforms generator output               |
+| Registry           | User-defined DgenRegistry containing generator registrations and configuration           |
+| Metadata           | Stable data model produced by the engine and consumed by generators                      |
+| Configuration      | Runtime configuration exposed by the user’s registry to the engine                       |
+| Output Destination | Location/pattern where generated output should be written                                |
+| Output File Type   | Extension/type of generated output; .g.dart by default                                   |
+| Strategy           | Defines how generated results become final output files                                  |
+| Parser             | Internal implementation responsible for parsing Dart source                              |
+| Protocol           | JSON-based communication format used between engine and worker                           |
+| Framing            | Mechanism used to identify individual protocol messages in the stdin/stdout stream       |
 
-### Guiding Philosophy
+## 28. Guiding Philosophy
 
-The design of dgen can be summarized in a single sentence.
+The design of dgen can be summarized as:
 
-The engine provides metadata, generators produce strings, and strategies decide how those strings become files.
+The engine discovers the project and produces metadata, the worker executes user-defined generators, and the engine decides how the resulting output becomes files.
 
-Everything else is an implementation detail.
+The engine owns orchestration.
+
+The worker owns Dart execution.
+
+The toolkit owns the generator authoring API.
+
+The parser remains an implementation detail.
+
+Generated output remains opaque.
+
+Configuration is resolved by Dart rather than reverse-engineered by the Rust engine.
+
+Everything else should remain as simple as possible until a concrete requirement demands additional complexity.
