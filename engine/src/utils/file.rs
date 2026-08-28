@@ -23,3 +23,18 @@ pub fn find_project_root() -> Result<PathBuf> {
 
     Err(anyhow!(error_message))
 }
+
+pub fn get_worker_entry(mut path: PathBuf) -> Result<String> {
+    let error_message = "Failed to read pubspec.yaml";
+
+    let content = fs::read_to_string(&path).with_context(|| error_message)?;
+    let pubspec: Pubspec = serde_saphyr::from_str(&content)
+        .with_context(|| "Did not find woker_entry defined in pubspec.yaml")?;
+
+    path.pop();
+
+    let worker_entry = path.join(PathBuf::from(pubspec.worker_entry));
+
+    println!("{}", &worker_entry.to_string_lossy());
+    Ok(String::from(worker_entry.to_string_lossy()))
+}
