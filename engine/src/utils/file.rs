@@ -1,0 +1,25 @@
+use anyhow::{Context, Result, anyhow};
+use std::{
+    env,
+    fmt::format,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use crate::structs::pubspec::{self, Pubspec};
+
+pub fn find_project_root() -> Result<PathBuf> {
+    let pubspec = "pubspec.yaml";
+    let error_message = "Could not locate Project root";
+    let mut current_dir = env::current_dir().with_context(|| error_message)?;
+
+    for dir in current_dir.ancestors() {
+        let candidate: PathBuf = dir.join(pubspec);
+
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(anyhow!(error_message))
+}
