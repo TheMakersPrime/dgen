@@ -17,3 +17,5 @@ serde-saphyr = {version = "1.0.1", default-features = false, features = ["deseri
 
 # Error Handling
 anyhow = "1.0.104"
+
+which = "8.0.6"
