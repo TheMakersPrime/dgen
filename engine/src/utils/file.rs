@@ -35,6 +35,5 @@ pub fn get_worker_entry(mut path: PathBuf) -> Result<String> {
 
     let worker_entry = path.join(PathBuf::from(pubspec.worker_entry));
 
-    println!("{}", &worker_entry.to_string_lossy());
     Ok(String::from(worker_entry.to_string_lossy()))
 }
